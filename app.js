@@ -242,6 +242,9 @@ function judgeTyped(q, text) {
   const trap = bestMatch(input, trapAnswers(q));
   if (right?.exact) return "correct";
   if (trap?.exact) return "trap";
+  // Near-misses the loose matching would otherwise wave through ("ursa minor" for "ursa major").
+  const reject = bestMatch(input, q.reject ?? []);
+  if (reject && reject.score >= Math.max(right?.score ?? 0, trap?.score ?? 0)) return "wrong";
   if (right && trap) return trap.score > right.score ? "trap" : "correct"; // hedging: the more specific one wins
   return right ? "correct" : trap ? "trap" : "wrong";
 }

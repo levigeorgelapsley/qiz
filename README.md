@@ -78,6 +78,7 @@ All questions are in `questions.json`:
   "points": 10,                   // optional, defaults to 10
   "accept": ["fat", "blubber"],   // optional: more answers that count when typed
   "trapAccept": ["h2o"],          // optional: more ways of typing the trap
+  "reject": ["ursa minor"],       // optional: close-but-wrong answers the loose matching would otherwise accept
   "typed": false,                 // optional: leave out of typed games (needs the options)
   "fact": "The hump is a store of fat…"
 }
