@@ -35,8 +35,17 @@ like a friendly quizmaster:
 
 If it marks you wrong and you were right, tap **I was right: count it**.
 
+Stuck? **Show the options** turns that question into multiple choice, worth 5 instead of 10.
+The obvious answer still costs 10.
+
 With friends, the host reads only the question. The phone shows the host the answer, other
 accepted answers and the trap; tap who answered, then **Right**, **Wrong** or **The obvious answer**.
+**Read out the options** does the same half-points switch for the whole panel.
+
+## Reviewing a game
+
+At the end of every game, **Review the questions** lists each one with what you answered (or who
+got it on a panel, and who fell for the obvious answer), the right answer, the trap and the fact.
 
 Questions that only work with the options shown ("Which of these…") are left out of typed games.
 

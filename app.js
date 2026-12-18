@@ -382,8 +382,25 @@ function startGame(names, mode = "panel", variant = "standard") {
 
 function roundOf(i) { return state.queue[i]?.round; }
 
+// Keeps a record of how a finished question went, for the review at the end.
+function logQuestion() {
+  const s = state.q;
+  if (state.phase !== "question" || !s || s.logged) return;
+  (state.log ??= []).push({
+    id: state.queue[state.idx].id,
+    events: s.events ?? [],   // [{ p: player index, r: "correct" | "trap" | "wrong" | "pass" }]
+    picked: s.picked,         // solo, multiple choice
+    said: s.typedAnswer,      // solo, typed
+    overridden: !!s.overridden,
+    hinted: !!s.hinted,       // typed game, options shown for half points
+    winner: s.winner,
+  });
+  s.logged = true;
+}
+
 function advance() {
   awardMode = false;
+  logQuestion();
   const next = state.idx + 1;
   if (next >= state.queue.length) {
     state.phase = "end";
@@ -449,6 +466,22 @@ function tapPlayer(i) {
 
 function currentQuestion() { return byId.get(state.queue[state.idx].id); }
 
+// Points for a right answer. Asking to see the options in a typed game halves them.
+function pointsFor(q, s = state.q) {
+  const pts = q.points ?? POINTS_CORRECT;
+  return s?.hinted ? Math.ceil(pts / 2) : pts;
+}
+
+// Typed game: show the multiple-choice options for this question, for half points.
+function showOptions() {
+  const s = state.q;
+  if (!state.typed || s.resolved || s.hinted) return;
+  if (!isSolo()) snapshot();
+  s.hinted = true;
+  save();
+  render();
+}
+
 // Scores the buzzing player's answer: "correct", "trap" or "wrong".
 function scoreAnswer(result) {
   const q = currentQuestion();
@@ -456,8 +489,9 @@ function scoreAnswer(result) {
   const p = state.players[s.buzzer];
   const who = isSolo() ? "" : `${p.name} `;
   state.stats ??= { correct: 0, traps: 0 };
+  (s.events ??= []).push({ p: s.buzzer, r: result });
   if (result === "correct") {
-    const pts = q.points ?? POINTS_CORRECT;
+    const pts = pointsFor(q, s);
     p.score += pts;
     s.resolved = true;
     s.winner = s.buzzer;
@@ -484,7 +518,7 @@ function tapOption(opt) {
   const result = opt === q.answer ? "correct" : opt === q.trap ? "trap" : "wrong";
   scoreAnswer(result);
   if (result !== "correct") s.tried[opt] = result;
-  if (isSolo()) { s.picked = opt; s.resolved = true; } // one choice per question when playing alone
+  if (isSolo()) { s.picked = opt; s.result = result; s.resolved = true; } // one choice per question when playing alone
   s.buzzer = null;
   save();
   render();
@@ -543,6 +577,7 @@ function reveal() {
 function endGameEarly() {
   if (!confirm(isSolo() ? "End this game and see your score?" : "End this game and show the scores?")) return;
   if (!isSolo()) snapshot();
+  logQuestion();
   state.phase = "end";
   save();
   render();
@@ -870,16 +905,17 @@ function questionView() {
   const num = state.idx + 1;
   const total = state.queue.length;
 
+  const pts = pointsFor(q, s);
   let prompt;
   if (isSolo() && state.typed) {
-    if (!s.resolved) prompt = "Type your answer.";
-    else if (s.result === "correct") prompt = s.overridden ? `Counted as right. +${q.points ?? POINTS_CORRECT}` : `Correct! +${q.points ?? POINTS_CORRECT}`;
+    if (!s.resolved) prompt = s.hinted ? `Pick an answer, now worth ${pts}.` : "Type your answer.";
+    else if (s.result === "correct") prompt = s.overridden ? `Counted as right. +${pts}` : `Correct! +${pts}`;
     else if (s.result === "trap") prompt = `The obvious answer. ${POINTS_TRAP}`;
     else if (s.result === "pass") prompt = "Passed. No points.";
     else prompt = "Not quite. No points.";
   } else if (isSolo()) {
     if (!s.resolved) prompt = "Pick an answer.";
-    else if (s.picked === q.answer) prompt = `Correct! +${q.points ?? POINTS_CORRECT}`;
+    else if (s.picked === q.answer) prompt = `Correct! +${pts}`;
     else if (s.picked === q.trap) prompt = `The obvious answer. ${POINTS_TRAP}`;
     else prompt = "Not quite. No points.";
   } else if (s.resolved) prompt = s.winner != null ? `${state.players[s.winner].name} got it.` : "Answer revealed.";
@@ -918,7 +954,14 @@ function questionView() {
     ),
     h("div", { class: "question" }, q.q),
     h("div", { class: "prompt" }, prompt),
-    !state.typed ? options : isSolo() ? typedSoloBlock(q, s) : typedPanelBlock(q, s),
+    state.typed && s.hinted && !isSolo() && !s.resolved
+      ? h("p", { class: "muted small" }, `Options shown: a right answer is now worth ${pts}.`)
+      : null,
+    !state.typed || s.hinted ? options : isSolo() ? typedSoloBlock(q, s) : typedPanelBlock(q, s),
+    state.typed && !s.hinted && !s.resolved
+      ? h("button", { class: "link hint-button", onclick: showOptions },
+          isSolo() ? `Stuck? Show the options (worth ${Math.ceil((q.points ?? POINTS_CORRECT) / 2)} instead)` : `Read out the options (worth ${Math.ceil((q.points ?? POINTS_CORRECT) / 2)} instead)`)
+      : null,
     s.resolved
       ? [
           h("div", { class: "card fact" }, h("p", {}, q.fact)),
@@ -982,6 +1025,47 @@ function typedPanelBlock(q, s) {
   ];
 }
 
+// One line saying how a question went: what you answered, or who got it on a panel.
+function reviewOutcome(q, e) {
+  const line = (cls, ...text) => h("p", { class: `outcome ${cls}` }, ...text);
+  if (isSolo()) {
+    const r = e.overridden ? "correct" : e.events.at(-1)?.r;
+    const label = { correct: "✓ Right", trap: "✗ The obvious answer", wrong: "✗ Wrong", pass: "Passed" }[r];
+    const cls = { correct: "good", trap: "trap", wrong: "bad", pass: "muted" }[r];
+    if (e.said) return line(cls, `${label}: you said “`, h("strong", {}, e.said), "”", e.overridden ? " (you counted it)" : "");
+    if (e.picked != null) return line(cls, `${label}: you picked “`, h("strong", {}, q.options[e.picked]), "”", e.hinted ? " (after seeing the options)" : "");
+    if (r === "pass") return line(cls, "Passed");
+    return line("muted", "Not answered");
+  }
+  const names = r => [...new Set(e.events.filter(x => x.r === r).map(x => state.players[x.p]?.name))].filter(Boolean);
+  const trapped = names("trap");
+  return h("div", {},
+    e.winner != null
+      ? line("good", `✓ ${state.players[e.winner]?.name ?? "Someone"} got it${e.hinted ? " (after the options were read out)" : ""}`)
+      : line("muted", "Nobody got it"),
+    trapped.length ? line("trap", `✗ Fell for the obvious answer: ${trapped.join(", ")}`) : null,
+  );
+}
+
+function reviewList() {
+  const log = (state.log ?? []).filter(e => byId.has(e.id));
+  if (!log.length) return null;
+  return h("details", { class: "review" },
+    h("summary", {}, `Review the questions (${log.length})`),
+    h("ol", { class: "review-list" }, log.map((e, i) => {
+      const q = byId.get(e.id);
+      return h("li", { class: "card answer-card" },
+        h("p", { class: "muted small" }, `${i + 1}. ${q.round === "gi" ? "Everybody Knows" : TOPICS[q.topic] ?? "Question"}`),
+        h("p", { class: "review-q" }, q.q),
+        reviewOutcome(q, e),
+        h("p", { class: "answer-line" }, h("span", { class: "label" }, "Answer"), q.options[q.answer]),
+        q.trap != null ? h("p", { class: "trap-line" }, h("span", { class: "label" }, "The obvious answer"), q.options[q.trap]) : null,
+        h("p", { class: "review-fact" }, q.fact),
+      );
+    })),
+  );
+}
+
 function soloEndView() {
   const score = state.players[0].score;
   const variant = state.variant ?? "standard";
@@ -1018,6 +1102,7 @@ function soloEndView() {
         ? h("p", { class: newBest ? "badge" : "muted" }, newBest ? "New personal best!" : `Your best: ${Math.max(state.prevBest, score)}`)
         : h("p", { class: "muted" }, "Best scores only count with all topics."),
     ),
+    reviewList(),
     h("div", { class: "stack", style: "margin-top:20px" },
       h("button", { class: "primary wide", onclick: () => { setup.typed = !!state.typed; startSolo(variant); } }, "Play again"),
       navigator.share
@@ -1040,6 +1125,7 @@ function endView() {
       class: p.score === top ? "winner" : "", style: `--c:${p.color}`,
     }, h("span", {}, p.name), h("span", { class: p.score < 0 ? "neg" : "" }, p.score)))),
     ranked.at(-1).score < 0 ? h("p", { class: "muted" }, `${ranked.at(-1).name} finishes in the red. Very well done.`) : null,
+    reviewList(),
     h("div", { class: "stack", style: "margin-top:20px" },
       h("button", { class: "primary wide", onclick: () => startGame(state.players.map(p => p.name)) }, "Play again, same panel"),
       h("button", { class: "ghost wide", onclick: quit }, "New game"),
