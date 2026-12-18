@@ -19,6 +19,7 @@ const DIFF_LABELS = { easy: "Easy", medium: "Medium", hard: "Hard", mixed: "Mixe
 const LEVEL_NAMES = { 1: "Easy", 2: "Medium", 3: "Hard" };
 const NAMES_KEY = "qiz.players.v1";
 const TOPICS_KEY = "qiz.topics.v1";
+const TYPED_KEY = "qiz.typed.v1"; // "1": no options, answers are typed (or judged by the host)
 const TOPICS = {
   animals: "Animals",
   space: "Space",
@@ -86,6 +87,7 @@ function loadSetup() {
     names: Array.isArray(names) && names.length >= 2 ? names : ["", "", ""],
     difficulty: DIFFICULTIES.hasOwnProperty(localStorage.getItem(DIFF_KEY)) ? localStorage.getItem(DIFF_KEY) : "mixed",
     topics: loadTopics(),
+    typed: localStorage.getItem(TYPED_KEY) === "1",
     mainCount: 10,
     giCount: 5,
   };
@@ -99,6 +101,150 @@ function loadTopics() {
 function saveTopics() { localStorage.setItem(TOPICS_KEY, JSON.stringify(setup.topics)); }
 
 function signed(n) { return n > 0 ? `+${n}` : String(n); }
+
+function setTyped(on) {
+  setup.typed = on;
+  localStorage.setItem(TYPED_KEY, on ? "1" : "0");
+  ui.keepScroll = true;
+  render();
+}
+
+// ---------- typed answers ----------
+// Loose matching, in the spirit of a pub quizmaster: case, punctuation,
+// accents, "the/a/an", small typos, plurals, surnames on their own and numbers
+// written as words all pass. A different number never does, and neither does
+// adding or dropping a "not".
+
+const NUMBER_WORDS = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
+  eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70,
+  eighty: 80, ninety: 90,
+};
+const NUMBER_SCALES = { hundred: 100, thousand: 1e3, million: 1e6, billion: 1e9, trillion: 1e12 };
+const FILLER = new Set(["the", "a", "an", "it", "its", "is", "was", "are", "were", "about", "around", "roughly",
+  "approximately", "approx", "just", "only", "like", "um", "er", "erm", "i", "think", "maybe", "probably", "of"]);
+const NEGATIONS = new Set(["no", "not", "never", "doesnt", "dont", "cant", "cannot", "isnt", "wont", "didnt",
+  "wasnt", "arent", "neither", "nor"]);
+
+function wordsToNumbers(tokens) {
+  const out = [];
+  let cur = null, total = 0;
+  const flush = () => {
+    if (cur == null) return;
+    out.push(String(+(total + cur).toFixed(6)));
+    cur = null; total = 0;
+  };
+  tokens.forEach((t, i) => {
+    if (Object.hasOwn(NUMBER_WORDS, t)) cur = (cur ?? 0) + NUMBER_WORDS[t];
+    else if (/^\d+(\.\d+)?$/.test(t)) { flush(); cur = parseFloat(t); }
+    else if (Object.hasOwn(NUMBER_SCALES, t)) {
+      const s = NUMBER_SCALES[t];
+      cur ??= 1; // "a million", "hundred"
+      if (s >= 1000) { total += cur * s; cur = 0; } else cur *= s;
+    }
+    else if (t === "and" && cur != null && Object.hasOwn(NUMBER_WORDS, tokens[i + 1] ?? "")) { /* "one hundred and six" */ }
+    else { flush(); out.push(t); }
+  });
+  flush();
+  return out;
+}
+
+function stem(t) {
+  if (/\d/.test(t) || t.length <= 3) return t;
+  if (t.endsWith("ies") && t.length > 4) return t.slice(0, -3) + "y";
+  if (t.endsWith("s") && !t.endsWith("ss")) return t.slice(0, -1);
+  return t;
+}
+
+function normalizeAnswer(text) {
+  const cleaned = String(text).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/%/g, " percent ")
+    .replace(/(\d),(?=\d{3}\b)/g, "$1")      // 300,000 -> 300000
+    .replace(/['’`ʻ]/g, "")                  // don't -> dont
+    .replace(/[^a-z0-9.]+/g, " ")
+    .replace(/\.(?!\d)|(?<!\d)\./g, " ");    // keep decimal points only
+  const tokens = wordsToNumbers(cleaned.split(/\s+/).filter(Boolean));
+  return tokens.filter(t => !FILLER.has(t)).map(t => (NEGATIONS.has(t) ? "not" : stem(t)));
+}
+
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) {
+      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+function tokenClose(a, b) {
+  if (a === b) return true;
+  if (/\d/.test(a) || /\d/.test(b)) return false;
+  const len = Math.min(a.length, b.length);
+  return len >= 5 && levenshtein(a, b) <= (len >= 9 ? 2 : 1);
+}
+
+// How well the typed tokens match one accepted answer: "exact", "close" or null.
+function matchTarget(input, target) {
+  const b = normalizeAnswer(target);
+  if (!input.length || !b.length) return null;
+  const as = input.join(" "), bs = b.join(" ");
+  if (as === bs) return "exact";
+  // Short letter tokens are identifiers, never typos: vitamin D isn't vitamin C, O negative isn't B negative.
+  const shortB = b.filter(t => t.length <= 2 && /^[a-z]+$/.test(t));
+  if (b.length > 1 && shortB.some(t => !input.includes(t))) return null;
+  if (input.some(t => t.length === 1 && /[a-z]/.test(t) && !b.includes(t))) return null;
+  const nums = x => x.filter(t => /\d/.test(t)).join(" ");
+  if (nums(input) !== nums(b)) return null; // a different number is never close enough
+  const neg = x => x.includes("not"); // every negation is normalised to "not"
+  if (neg(input) !== neg(b)) return null;   // "not maths" is not "maths"
+  const allow = bs.length <= 4 ? 0 : bs.length <= 8 ? 1 : bs.length <= 14 ? 2 : Math.min(4, Math.floor(bs.length * 0.15));
+  if (levenshtein(as, bs) <= allow) return "close";
+  const sig = x => x.filter(t => t.length >= 3 || /\d/.test(t));
+  const A = sig(input), B = sig(b);
+  if (!A.length || !B.length) return null;
+  // Said a bit more than needed ("Thomas Edison" for "Edison").
+  if (B.every(t => A.some(u => tokenClose(t, u))) && A.length <= B.length + 3) return "close";
+  // Said the key part of a longer answer ("Gagarin" for "Yuri Gagarin").
+  if (A.every(t => B.some(u => tokenClose(t, u))) && A.join("").length >= B.join("").length * 0.5) return "close";
+  return null;
+}
+
+// An option's text, plus the short form before any colon, bracket or comma.
+function answerForms(text) {
+  const before = text.split(/[:;(]/)[0];
+  return [text, before, before.split(",")[0]].filter(s => s.trim());
+}
+function acceptedAnswers(q) { return [...answerForms(q.options[q.answer]), ...(q.accept ?? [])]; }
+function trapAnswers(q) { return [...(q.trap != null ? answerForms(q.options[q.trap]) : []), ...(q.trapAccept ?? [])]; }
+
+function bestMatch(input, targets) {
+  let best = null;
+  for (const t of targets) {
+    const m = matchTarget(input, t);
+    if (!m) continue;
+    const score = (m === "exact" ? 1000 : 0) + normalizeAnswer(t).join(" ").length;
+    if (!best || score > best.score) best = { exact: m === "exact", score };
+  }
+  return best;
+}
+
+// "correct", "trap" or "wrong".
+function judgeTyped(q, text) {
+  const input = normalizeAnswer(text);
+  if (!input.length) return "wrong";
+  const right = bestMatch(input, acceptedAnswers(q));
+  const trap = bestMatch(input, trapAnswers(q));
+  if (right?.exact) return "correct";
+  if (trap?.exact) return "trap";
+  if (right && trap) return trap.score > right.score ? "trap" : "correct"; // hedging: the more specific one wins
+  return right ? "correct" : trap ? "trap" : "wrong";
+}
 
 // ---------- sound and feedback ----------
 
@@ -166,11 +312,13 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 // difficulty (fewer if the topics don't have enough). Unseen
 // questions at that difficulty come first, then seen ones, and only if the
 // level runs out entirely does it borrow from the nearest level.
-function pickQuestions(round, count, difficulty = "mixed", topics = Object.keys(TOPICS)) {
+// Typed games skip questions that only make sense with the options shown
+// ("Which of these…", marked "typed": false).
+function pickQuestions(round, count, difficulty = "mixed", topics = Object.keys(TOPICS), typed = false) {
   if (count <= 0) return [];
   const target = DIFFICULTIES[difficulty] ?? null;
   const dist = q => (target == null ? 0 : Math.abs((q.difficulty ?? 2) - target));
-  const pool = questions.filter(q => q.round === round && topics.includes(q.topic));
+  const pool = questions.filter(q => q.round === round && topics.includes(q.topic) && !(typed && q.typed === false));
   const exact = pool.filter(q => dist(q) === 0);
   const seen = new Set(readJSON(SEEN_KEY, []));
   if (exact.filter(q => !seen.has(q.id)).length < count) {
@@ -190,7 +338,7 @@ function readBest() {
   if (typeof v === "number") return { "standard:mixed": v }; // from before difficulty levels
   return v && typeof v === "object" ? v : {};
 }
-function bestKey(variant, difficulty) { return `${variant}:${difficulty}`; }
+function bestKey(variant, difficulty, typed = false) { return `${variant}:${difficulty}${typed ? ":typed" : ""}`; }
 
 function markSeen(id) {
   const seen = new Set(readJSON(SEEN_KEY, []));
@@ -202,8 +350,9 @@ function startGame(names, mode = "panel", variant = "standard") {
   const counts = mode === "solo" ? SOLO[variant] : setup;
   const difficulty = setup.difficulty;
   const topics = setup.topics.slice();
-  const main = pickQuestions("main", counts.mainCount, difficulty, topics).map(id => ({ id, round: "main" }));
-  const gi = pickQuestions("gi", counts.giCount, difficulty, topics).map(id => ({ id, round: "gi" }));
+  const typed = setup.typed;
+  const main = pickQuestions("main", counts.mainCount, difficulty, topics, typed).map(id => ({ id, round: "main" }));
+  const gi = pickQuestions("gi", counts.giCount, difficulty, topics, typed).map(id => ({ id, round: "gi" }));
   if (!main.length && !gi.length) {
     alert("None of the chosen topics have questions for this game. Pick more topics in the menu.");
     return;
@@ -213,6 +362,7 @@ function startGame(names, mode = "panel", variant = "standard") {
     mode,
     variant,
     difficulty,
+    typed,
     allTopics: topics.length === Object.keys(TOPICS).length,
     stats: { correct: 0, traps: 0 },
     players: names.map((name, i) => ({ name, score: 0, color: COLORS[i % COLORS.length] })),
@@ -294,16 +444,16 @@ function tapPlayer(i) {
   render();
 }
 
-function tapOption(opt) {
-  const q = byId.get(state.queue[state.idx].id);
+function currentQuestion() { return byId.get(state.queue[state.idx].id); }
+
+// Scores the buzzing player's answer: "correct", "trap" or "wrong".
+function scoreAnswer(result) {
+  const q = currentQuestion();
   const s = state.q;
-  if (isSolo()) s.buzzer = 0;
-  if (s.resolved || s.tried[opt] || s.buzzer == null) return;
-  if (!isSolo()) snapshot();
   const p = state.players[s.buzzer];
   const who = isSolo() ? "" : `${p.name} `;
   state.stats ??= { correct: 0, traps: 0 };
-  if (opt === q.answer) {
+  if (result === "correct") {
     const pts = q.points ?? POINTS_CORRECT;
     p.score += pts;
     s.resolved = true;
@@ -311,18 +461,69 @@ function tapOption(opt) {
     state.stats.correct++;
     sounds.good();
     flash("good", "Correct!", `${who}${signed(pts)}`);
-  } else if (opt === q.trap) {
+  } else if (result === "trap") {
     p.score += POINTS_TRAP;
-    s.tried[opt] = "trap";
     state.stats.traps++;
     sounds.trap();
     navigator.vibrate?.([200, 100, 200, 100, 400]);
     flash("trap", "The obvious answer!", `${who}${signed(POINTS_TRAP)}`);
-  } else {
-    s.tried[opt] = "wrong";
+  } else if (result === "wrong") {
     sounds.wrong();
   }
+}
+
+function tapOption(opt) {
+  const q = currentQuestion();
+  const s = state.q;
+  if (isSolo()) s.buzzer = 0;
+  if (s.resolved || s.tried[opt] || s.buzzer == null) return;
+  if (!isSolo()) snapshot();
+  const result = opt === q.answer ? "correct" : opt === q.trap ? "trap" : "wrong";
+  scoreAnswer(result);
+  if (result !== "correct") s.tried[opt] = result;
   if (isSolo()) { s.picked = opt; s.resolved = true; } // one choice per question when playing alone
+  s.buzzer = null;
+  save();
+  render();
+}
+
+// Solo, typed: check what the player typed. An empty answer is a pass.
+function submitTyped(text) {
+  const s = state.q;
+  if (s.resolved) return;
+  s.buzzer = 0;
+  s.typedAnswer = text.trim();
+  s.result = s.typedAnswer ? judgeTyped(currentQuestion(), s.typedAnswer) : "pass";
+  scoreAnswer(s.result);
+  s.resolved = true;
+  s.buzzer = null;
+  save();
+  render();
+}
+
+// Solo, typed: the player says the checker got it wrong. Honour system.
+function overrideTyped() {
+  const s = state.q;
+  if (!isSolo() || !s.resolved || !["wrong", "trap"].includes(s.result)) return;
+  const q = currentQuestion();
+  const p = state.players[0];
+  if (s.result === "trap") { p.score -= POINTS_TRAP; state.stats.traps--; }
+  p.score += q.points ?? POINTS_CORRECT;
+  state.stats.correct++;
+  s.result = "correct";
+  s.winner = 0;
+  s.overridden = true;
+  sounds.good();
+  save();
+  render();
+}
+
+// Panel, typed: the host judges what the buzzing player said.
+function judgePanel(result) {
+  const s = state.q;
+  if (s.resolved || s.buzzer == null) return;
+  snapshot();
+  scoreAnswer(result);
   s.buzzer = null;
   save();
   render();
@@ -376,6 +577,7 @@ function render() {
     window.scrollTo(0, 0);
   }
   ui.keepScroll = false;
+  document.getElementById("answer-input")?.focus({ preventScroll: true });
 }
 
 function openMenu() { ui.menu = true; ui.menuJustOpened = true; ui.keepScroll = true; render(); }
@@ -393,9 +595,19 @@ function settingsSummary() {
 
 function bestFor(variant) {
   if (!allTopics()) return "";
-  const b = readBest()[bestKey(variant, setup.difficulty)];
+  const b = readBest()[bestKey(variant, setup.difficulty, setup.typed)];
   return b != null ? ` Best: ${b}.` : "";
 }
+
+// The multiple choice / typed answers switch, on the home page and in the menu.
+function answerModeSwitch() {
+  return h("div", { class: "seg", role: "group", "aria-label": "How you answer" },
+    h("button", { "aria-pressed": String(!setup.typed), onclick: () => setTyped(false) }, "Multiple choice"),
+    h("button", { "aria-pressed": String(setup.typed), onclick: () => setTyped(true) }, "Type answers"),
+  );
+}
+const TYPED_HELP = "No options: type the answer yourself, or with friends the host judges what people say. " +
+  "Close enough counts: spelling slips, surnames only and numbers in words are all fine.";
 
 function resumeCard() {
   const saved = readJSON(SAVE_KEY, null);
@@ -428,6 +640,8 @@ function homeView() {
     h("button", { class: "wide gi-button", onclick: () => startSolo("gi") }, "Everybody Knows only"),
     h("p", { class: "muted small center" },
       `${SOLO.gi.giCount} questions everyone thinks they know the answer to.${bestFor("gi")}`),
+    h("div", { class: "answer-mode" }, answerModeSwitch(),
+      setup.typed ? h("p", { class: "muted small center" }, "No options. Type it; close enough counts.") : null),
     h("button", { class: "settings-chip", onclick: openMenu }, settingsSummary(), h("span", { class: "muted" }, " · change")),
     resumeCard(),
     h("button", { class: "link", onclick: () => { ui.screen = "panel"; render(); } }, "Playing with friends? Host a panel game →"),
@@ -484,6 +698,8 @@ function panelView() {
       h("h2", {}, "Game"),
       seg("Main questions", "mainCount", [5, 10, 15, 20]),
       seg("Everybody Knows (final round)", "giCount", [0, 3, 5, 8]),
+      h("div", { class: "stack" }, h("div", { class: "muted small" }, "Answers"), answerModeSwitch(),
+        setup.typed ? h("p", { class: "muted small" }, "Read out the question only. You'll see the answer and the trap; tap who answered, then Right, Wrong or The obvious answer.") : null),
       h("button", { class: "settings-chip", onclick: openMenu }, settingsSummary(), h("span", { class: "muted" }, " · change")),
     ),
     h("button", {
@@ -517,9 +733,11 @@ function menuView() {
     render();
   };
   const best = readBest();
-  const bestRows = Object.keys(SOLO).flatMap(v => Object.keys(DIFFICULTIES)
-    .filter(d => best[bestKey(v, d)] != null)
-    .map(d => h("li", {}, h("span", {}, `${SOLO[v].label} · ${DIFF_LABELS[d]}`), h("strong", {}, best[bestKey(v, d)]))));
+  const bestRows = [false, true].flatMap(typed => Object.keys(SOLO).flatMap(v => Object.keys(DIFFICULTIES)
+    .filter(d => best[bestKey(v, d, typed)] != null)
+    .map(d => h("li", {},
+      h("span", {}, `${SOLO[v].label} · ${DIFF_LABELS[d]}${typed ? " · typed" : ""}`),
+      h("strong", {}, best[bestKey(v, d, typed)])))));
 
   return [
     h("div", { class: "scrim", onclick: closeMenu }),
@@ -535,6 +753,13 @@ function menuView() {
           "aria-pressed": String(setup.difficulty === d),
           onclick: () => { setup.difficulty = d; localStorage.setItem(DIFF_KEY, d); render(); },
         }, DIFF_LABELS[d]))),
+      ),
+
+      h("section", { class: "stack" },
+        h("h3", {}, "Answers"),
+        answerModeSwitch(),
+        h("p", { class: "muted small" }, setup.typed ? TYPED_HELP
+          : "Pick from the options. Switch to typed answers if the options make it too easy."),
       ),
 
       h("section", { class: "stack" },
@@ -572,6 +797,9 @@ function menuView() {
             "and the question stays open for the others."),
           h("p", {}, `Tap ★ then a name to give ${POINTS_INTERESTING} points for an interesting answer, right or wrong. ` +
             "↶ undoes the last scoring tap."),
+          h("p", {}, "Typed answers: no options at all. Alone, type your answer (an empty answer is a pass); " +
+            "near misses in spelling count, and if the checker is too strict you can tell it you were right. " +
+            "With friends, read just the question; the host sees the answer and the trap and judges what people say."),
           h("p", {}, "The last round is Everybody Knows: questions where the answer everyone \"knows\" is wrong. " +
             "Scores below zero are allowed and encouraged."),
         ),
@@ -621,6 +849,8 @@ function introView() {
     h("div", { class: "card" },
       isGi
         ? h("p", {}, `${count} questions everyone thinks they know. The obvious answer is almost always wrong, and it costs ${-POINTS_TRAP} points.`)
+        : isSolo() && state.typed
+          ? h("p", {}, `${count} questions, no options: type each answer. Close enough counts. Right answers score ${POINTS_CORRECT}; the obvious-but-wrong answer costs ${-POINTS_TRAP}.`)
         : isSolo()
           ? h("p", {}, `${count} questions, one choice each. Right answers score ${POINTS_CORRECT}. Watch out for the obvious-but-wrong answer: it costs ${-POINTS_TRAP}.`)
           : h("p", {}, `${count} questions. Right answers score ${POINTS_CORRECT}, the obvious wrong answer costs ${-POINTS_TRAP}, and interesting answers can earn a bonus.`),
@@ -638,7 +868,13 @@ function questionView() {
   const total = state.queue.length;
 
   let prompt;
-  if (isSolo()) {
+  if (isSolo() && state.typed) {
+    if (!s.resolved) prompt = "Type your answer.";
+    else if (s.result === "correct") prompt = s.overridden ? `Counted as right. +${q.points ?? POINTS_CORRECT}` : `Correct! +${q.points ?? POINTS_CORRECT}`;
+    else if (s.result === "trap") prompt = `The obvious answer. ${POINTS_TRAP}`;
+    else if (s.result === "pass") prompt = "Passed. No points.";
+    else prompt = "Not quite. No points.";
+  } else if (isSolo()) {
     if (!s.resolved) prompt = "Pick an answer.";
     else if (s.picked === q.answer) prompt = `Correct! +${q.points ?? POINTS_CORRECT}`;
     else if (s.picked === q.trap) prompt = `The obvious answer. ${POINTS_TRAP}`;
@@ -646,7 +882,7 @@ function questionView() {
   } else if (s.resolved) prompt = s.winner != null ? `${state.players[s.winner].name} got it.` : "Answer revealed.";
   else if (awardMode) prompt = "Tap a player to award the interesting-answer bonus.";
   else if (s.buzzer == null) prompt = "Who's answering? Tap their name.";
-  else prompt = `What did ${state.players[s.buzzer].name} say?`;
+  else prompt = state.typed ? `Was ${state.players[s.buzzer].name} right?` : `What did ${state.players[s.buzzer].name} say?`;
 
   const letters = "ABCDEF";
   const options = h("div", { class: "options" }, s.order.map((opt, pos) => {
@@ -679,7 +915,7 @@ function questionView() {
     ),
     h("div", { class: "question" }, q.q),
     h("div", { class: "prompt" }, prompt),
-    options,
+    !state.typed ? options : isSolo() ? typedSoloBlock(q, s) : typedPanelBlock(q, s),
     s.resolved
       ? [
           h("div", { class: "card fact" }, h("p", {}, q.fact)),
@@ -691,6 +927,58 @@ function questionView() {
   ];
 }
 
+// The answer, other accepted answers and the trap, for a typed game.
+function answerCard(q, heading) {
+  const extra = (q.accept ?? []).filter(a => normalizeAnswer(a).join(" ") !== normalizeAnswer(q.options[q.answer]).join(" "));
+  return h("div", { class: "card answer-card" },
+    heading,
+    h("p", { class: "answer-line" }, h("span", { class: "label" }, "Answer"), q.options[q.answer]),
+    extra.length ? h("p", { class: "muted small" }, `Also counts: ${extra.slice(0, 8).join(", ")}`) : null,
+    q.trap != null ? h("p", { class: "trap-line" }, h("span", { class: "label" }, "The obvious answer"), q.options[q.trap]) : null,
+  );
+}
+
+function typedSoloBlock(q, s) {
+  if (!s.resolved) {
+    const input = h("input", {
+      type: "text", id: "answer-input", class: "answer-input", placeholder: "Your answer",
+      autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false",
+      enterkeyhint: "done", maxlength: 80, "aria-label": "Your answer",
+    });
+    return h("form", { class: "typed stack", onsubmit: e => { e.preventDefault(); submitTyped(input.value); } },
+      input,
+      h("div", { class: "row" },
+        h("button", { class: "primary", type: "submit" }, "Answer"),
+        h("button", { class: "ghost", type: "button", onclick: () => submitTyped("") }, "Pass"),
+      ),
+    );
+  }
+  const cls = { correct: "good", trap: "bad", wrong: "meh", pass: "meh" }[s.result] ?? "meh";
+  return [
+    answerCard(q, h("p", { class: `you-said ${cls}` },
+      s.typedAnswer ? ["You said: ", h("strong", {}, `“${s.typedAnswer}”`)] : "You passed.")),
+    ["wrong", "trap"].includes(s.result) && s.typedAnswer
+      ? h("button", { class: "link", onclick: overrideTyped }, "I was right: count it")
+      : null,
+  ];
+}
+
+function typedPanelBlock(q, s) {
+  const card = answerCard(q, h("p", { class: "muted small host-note" }, "For the host: read out the question only."));
+  if (s.resolved) return card;
+  const off = s.buzzer == null || awardMode;
+  return [
+    card,
+    h("div", { class: "judge" },
+      h("button", { class: "judge-right", disabled: off, onclick: () => judgePanel("correct") }, "✓ Right"),
+      q.trap != null
+        ? h("button", { class: "judge-trap", disabled: off, onclick: () => judgePanel("trap") }, "The obvious answer")
+        : null,
+      h("button", { class: "judge-wrong", disabled: off, onclick: () => judgePanel("wrong") }, "✗ Wrong"),
+    ),
+  ];
+}
+
 function soloEndView() {
   const score = state.players[0].score;
   const variant = state.variant ?? "standard";
@@ -698,7 +986,7 @@ function soloEndView() {
   const countsForBest = state.allTopics !== false; // a topic-limited game isn't comparable
   if (countsForBest && !state.bestSaved) {
     const best = readBest();
-    const key = bestKey(variant, difficulty);
+    const key = bestKey(variant, difficulty, !!state.typed);
     state.prevBest = best[key] ?? null;
     if (state.prevBest == null || score > state.prevBest) {
       best[key] = score;
@@ -714,12 +1002,12 @@ function soloEndView() {
   else if (traps === 0) verdict = "Not fooled once. Suspiciously good.";
   else if (correct >= state.queue.length * 0.7) verdict = "Very interesting.";
   else verdict = "Not bad at all.";
-  const label = `${variant === "gi" ? "Everybody Knows, " : ""}${DIFF_LABELS[difficulty].toLowerCase()}`;
+  const label = `${variant === "gi" ? "Everybody Knows, " : ""}${DIFF_LABELS[difficulty].toLowerCase()}${state.typed ? ", no multiple choice" : ""}`;
   const shareText = `I scored ${score} on Qiz (${label}) and fell for the obvious answer ${traps} time${traps === 1 ? "" : "s"}.`;
   return [
     h("div", { class: "big-title" }, `${score} points`),
     h("p", { class: "muted" }, verdict),
-    h("p", { class: "muted small" }, `${SOLO[variant].label} · ${DIFF_LABELS[difficulty]}${countsForBest ? "" : " · chosen topics"}`),
+    h("p", { class: "muted small" }, `${SOLO[variant].label} · ${DIFF_LABELS[difficulty]}${state.typed ? " · typed answers" : ""}${countsForBest ? "" : " · chosen topics"}`),
     h("div", { class: "card" },
       h("p", {}, `Right: ${correct} of ${state.queue.length}`),
       h("p", {}, `Fell for the obvious answer: ${traps}`),
@@ -728,7 +1016,7 @@ function soloEndView() {
         : h("p", { class: "muted" }, "Best scores only count with all topics."),
     ),
     h("div", { class: "stack", style: "margin-top:20px" },
-      h("button", { class: "primary wide", onclick: () => startSolo(variant) }, "Play again"),
+      h("button", { class: "primary wide", onclick: () => { setup.typed = !!state.typed; startSolo(variant); } }, "Play again"),
       navigator.share
         ? h("button", { class: "wide", onclick: () => navigator.share({ text: shareText, url: location.href.split("#")[0] }).catch(() => {}) }, "Share your score")
         : null,

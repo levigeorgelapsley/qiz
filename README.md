@@ -17,7 +17,28 @@ menu (or tap the settings line under the buttons):
 - **Topics:** Animals, Space, Chemistry, Human body, Science & nature, History, Geography,
   Food & drink, Words & culture. Narrow topics can mean shorter games, and best scores are only
   recorded with all topics on.
+- **Answers:** Multiple choice, or **Type answers** (also on the start page). Typed games show no
+  options at all. Best scores are kept separately for each.
 - **Play with friends**, your best scores, and how to play.
+
+## No multiple choice (typed answers)
+
+Playing alone, you type each answer, or leave it empty to pass. The checker is deliberately loose,
+like a friendly quizmaster:
+
+- case, punctuation, accents and "the/a/an" don't matter
+- small spelling slips pass ("Canbera", "Mendeleyev")
+- a surname alone is fine ("Gagarin"), and so is saying a bit more ("Thomas Edison")
+- numbers can be digits or words ("twelve", "one hundred and sixteen", "1.3 million")
+- a different number never passes, and neither does adding or dropping a "not"
+- typing the trap answer still costs points
+
+If it marks you wrong and you were right, tap **I was right: count it**.
+
+With friends, the host reads only the question. The phone shows the host the answer, other
+accepted answers and the trap; tap who answered, then **Right**, **Wrong** or **The obvious answer**.
+
+Questions that only work with the options shown ("Which of these…") are left out of typed games.
 
 ## Playing alone
 
@@ -55,9 +76,17 @@ All questions are in `questions.json`:
   "answer": 0,                    // index of the right option
   "trap": 1,                      // index of the obvious wrong option, or null
   "points": 10,                   // optional, defaults to 10
+  "accept": ["fat", "blubber"],   // optional: more answers that count when typed
+  "trapAccept": ["h2o"],          // optional: more ways of typing the trap
+  "typed": false,                 // optional: leave out of typed games (needs the options)
   "fact": "The hump is a store of fat…"
 }
 ```
+
+For typed games the right option's text already counts, and so does its short form before any
+colon, bracket or comma ("Leif Erikson, around the year 1000" accepts "Leif Erikson"). Use
+`accept` for anything else a person might reasonably say, especially when the option is a long
+phrase.
 
 ## Running it
 
