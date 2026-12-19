@@ -3,7 +3,7 @@
 // load. Offline, the last copy saved in the cache is served instead. On a slow or
 // patchy connection, the saved copy is used if the network hasn't answered within
 // NETWORK_WAIT_MS; the network request carries on and refreshes the cache for next time.
-const CACHE = "qiz-v12";
+const CACHE = "qiz-v13";
 const NETWORK_WAIT_MS = 6000;
 const FILES = ["./", "index.html", "style.css", "app.js", "questions.json",
   "manifest.webmanifest", "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png"];

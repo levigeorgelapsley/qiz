@@ -847,7 +847,7 @@ function menuView() {
 }
 
 function scoreboard({ pickable }) {
-  return h("div", { class: "scores" }, state.players.map((p, i) => {
+  return h("div", { class: isSolo() ? "scores solo" : "scores" }, state.players.map((p, i) => {
     const selected = state.q && state.q.buzzer === i;
     const classes = ["chip"];
     if (selected) classes.push("selected");
@@ -864,7 +864,7 @@ function scoreboard({ pickable }) {
 }
 
 function toolbar(extra = []) {
-  if (isSolo()) return h("div", { class: "toolbar" }, h("button", { class: "ghost", onclick: endGameEarly }, "End game"));
+  if (isSolo()) return h("div", { class: "toolbar solo" }, h("button", { class: "link", onclick: endGameEarly }, "End game"));
   return h("div", { class: "toolbar" },
     h("button", {
       class: awardMode ? "on" : "", "aria-pressed": String(awardMode),
@@ -923,6 +923,12 @@ function questionView() {
   else if (s.buzzer == null) prompt = "Who's answering? Tap their name.";
   else prompt = state.typed ? `Was ${state.players[s.buzzer].name} right?` : `What did ${state.players[s.buzzer].name} say?`;
 
+  // Colour the feedback line by outcome once a solo question is settled.
+  const outcome = !isSolo() || !s.resolved ? null
+    : state.typed && !s.hinted ? (s.overridden ? "correct" : s.result)
+    : s.picked === q.answer ? "correct" : s.picked === q.trap ? "trap" : "wrong";
+  const tone = { correct: "good", trap: "bad", wrong: "muted", pass: "muted" }[outcome] ?? "";
+
   const letters = "ABCDEF";
   const options = h("div", { class: "options" }, s.order.map((opt, pos) => {
     const tried = s.tried[opt];
@@ -952,15 +958,18 @@ function questionView() {
         isGi ? " · " : null,
         LEVEL_NAMES[q.difficulty] ?? ""),
     ),
+    h("div", { class: "progress", "aria-hidden": "true" },
+      h("span", { style: `width:${(100 * (num - (s.resolved ? 0 : 1)) / total).toFixed(1)}%` })),
     h("div", { class: "question" }, q.q),
-    h("div", { class: "prompt" }, prompt),
+    h("div", { class: "prompt" + (tone ? ` ${tone}` : "") }, prompt),
     state.typed && s.hinted && !isSolo() && !s.resolved
       ? h("p", { class: "muted small" }, `Options shown: a right answer is now worth ${pts}.`)
       : null,
     !state.typed || s.hinted ? options : isSolo() ? typedSoloBlock(q, s) : typedPanelBlock(q, s),
     state.typed && !s.hinted && !s.resolved
-      ? h("button", { class: "link hint-button", onclick: showOptions },
-          isSolo() ? `Stuck? Show the options (worth ${Math.ceil((q.points ?? POINTS_CORRECT) / 2)} instead)` : `Read out the options (worth ${Math.ceil((q.points ?? POINTS_CORRECT) / 2)} instead)`)
+      ? h("button", { class: "hint-button", onclick: showOptions },
+          h("span", {}, isSolo() ? "Stuck? Show the options" : "Read out the options"),
+          h("span", { class: "hint-cost" }, `worth ${Math.ceil((q.points ?? POINTS_CORRECT) / 2)}, not ${q.points ?? POINTS_CORRECT}`))
       : null,
     s.resolved
       ? [
